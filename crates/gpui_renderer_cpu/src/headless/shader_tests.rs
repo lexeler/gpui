@@ -12,7 +12,7 @@ use gpui::CornerCurve;
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
     Corners, DevicePixels, Edges, FillOptions, FillRule, FontId, GlyphId, Hsla, ImageId,
-    MonochromeSprite, PaintedPath, PathBuilder, PathStyle, Pixels, PlatformAtlas,
+    MonochromeSprite, PaintedPath, Path, PathBuilder, PathStyle, Pixels, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Primitive, Quad, Radians, RenderGlyphParams,
     RenderImageParams, RenderSvgParams, ScaledPixels, Scene, Shadow, Size, SubpixelSprite,
     TransformationMatrix, Underline, checkerboard, hsla, linear_color_stop, linear_gradient,
@@ -242,13 +242,15 @@ fn underline(random: &mut Random, scale: f32) -> Primitive {
     .into()
 }
 
-fn path(random: &mut Random, scale: f32) -> Primitive {
+/// A path whose points are all `shift` device pixels away from where they would be.
+fn outline(random: &mut Random, scale: f32, shift: [f32; 2]) -> Path {
+    let shift = shift.map(|shift| shift / scale);
     let origin = [random.eighths(130), random.eighths(130)];
     let extent = random.pick(&[8.0, 25.0, 60.0]);
     let at = |random: &mut Random| {
         let mut along = |start: f32| px(start + random.below(1000) as f32 / 1000.0 * extent);
         let x = along(origin[0]);
-        point(x, along(origin[1]))
+        point(x + px(shift[0]), along(origin[1]) + px(shift[1]))
     };
     let is_stroke = random.chance(3);
     let mut builder = if is_stroke {
@@ -275,9 +277,14 @@ fn path(random: &mut Random, scale: f32) -> Primitive {
     if random.chance(2) {
         builder.close();
     }
+    builder.build().expect("the path is finite")
+}
+
+fn path(random: &mut Random, scale: f32) -> Primitive {
+    let path = outline(random, scale, [0.0; 2]);
     let mask = random.mask(1.0);
     PaintedPath::new(
-        builder.build().expect("the path is finite"),
+        path,
         scale,
         ContentMask {
             bounds: mask.bounds.map(|value| px(value.as_f32() / scale)),
@@ -488,6 +495,18 @@ impl Renderers {
         &mut self,
         primitives: impl Fn(&[AtlasTile]) -> Vec<Primitive>,
     ) -> Result<[BgraImage; 2]> {
+        let extent = Size {
+            width: DevicePixels(SIDE),
+            height: DevicePixels(SIDE),
+        };
+        self.draw_sized(extent, primitives)
+    }
+
+    fn draw_sized(
+        &mut self,
+        extent: Size<DevicePixels>,
+        primitives: impl Fn(&[AtlasTile]) -> Vec<Primitive>,
+    ) -> Result<[BgraImage; 2]> {
         let scene = |tiles: &[AtlasTile]| {
             let mut scene = Scene::default();
             for primitive in primitives(tiles) {
@@ -495,10 +514,6 @@ impl Renderers {
             }
             scene.finish();
             scene
-        };
-        let extent = Size {
-            width: DevicePixels(SIDE),
-            height: DevicePixels(SIDE),
         };
         Ok([
             self.cpu
@@ -638,4 +653,48 @@ fn primitives_of_all_kinds_match_the_shaders() -> Result<()> {
         },
         ROUNDED_TEXTURE_POSITIONS,
     )
+}
+
+/// Draws one path on black at `to`: it was built `from` pixels away and moved back.
+fn moved(seed: u32, from: [f32; 2], to: [f32; 2]) -> impl Fn(&[AtlasTile]) -> Vec<Primitive> {
+    move |_| {
+        let mut random = Random::new(seed);
+        let scale = random.pick(&[1.0, 1.25, 1.5, 2.0]);
+        let path = outline(&mut random, scale, [to[0] + from[0], to[1] + from[1]]);
+        let mask = if random.chance(2) {
+            scaled(to, [SIDE as f32; 2], 1.0)
+        } else {
+            scaled([to[0] + 40.0, to[1] + 30.5], [55.5, 61.0], 1.0)
+        };
+        let path = path.translated(point(px(-from[0] / scale), px(-from[1] / scale)));
+        let mask = mask.map(|value| px(value.as_f32() / scale));
+        let color = gpui::white().into();
+        vec![PaintedPath::new(path, scale, ContentMask { bounds: mask }, color).into()]
+    }
+}
+
+/// Rounding to `f32` puts the points of a path elsewhere in the last bits.
+#[track_caller]
+fn assert_same_path(one: &BgraImage, other: &BgraImage, about: &str) {
+    for (one, other) in one.pixels().iter().zip(other.pixels()) {
+        let mut channels = one.iter().zip(other);
+        assert!(channels.all(|(a, b)| a.abs_diff(*b) <= 1), "{about}");
+    }
+}
+
+#[test]
+fn moved_paths_match_new_ones() -> Result<()> {
+    let Some(mut renderers) = Renderers::new()? else {
+        return Ok(());
+    };
+    for seed in 1..=SCENES {
+        let new = renderers.draw(moved(seed, [0.0; 2], [0.0; 2]))?;
+        for from in [[0.0, 24.0], [-7.0, -131.0], [256.0, -256.0], [0.0, 256.0]] {
+            let old = renderers.draw(moved(seed, from, [0.0; 2]))?;
+            for (new, old) in new.iter().zip(&old) {
+                assert_same_path(new, old, &format!("scene {seed} built {from:?} away"));
+            }
+        }
+    }
+    Ok(())
 }
