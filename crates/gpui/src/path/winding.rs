@@ -934,6 +934,7 @@ impl PathCurve {
     }
 
     /// The curve's x extent between two heights.
+    #[inline]
     fn x_range(&self, top: f32, bottom: f32) -> (f32, f32) {
         let top = top.fast_max(self.p0.y);
         let bottom = bottom.fast_min(self.p1.y);
