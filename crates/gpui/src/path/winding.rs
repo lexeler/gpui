@@ -30,7 +30,11 @@ use crate::{
     scene::{BufferRetention, shrink_vec},
 };
 use gpui_util::collections::FxBuildHasher;
-use std::{cell::RefCell, hash::BuildHasher, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    hash::BuildHasher,
+    sync::{Arc, OnceLock},
+};
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -70,6 +74,8 @@ pub(crate) struct PathTiles {
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
     geometry_key: OnceLock<u64>,
+    /// The tiles these were moved from, kept while these are painted.
+    _whole: Option<Arc<PathTiles>>,
 }
 
 impl PartialEq for PathTiles {
@@ -103,6 +109,39 @@ impl PathTiles {
         *self
             .geometry_key
             .get_or_init(|| FxBuildHasher.hash_one((&self.curves, &self.tiles)))
+    }
+
+    /// Copies the tiles of `whole` within `mask` to where `by` moves them, in device pixels.
+    pub(super) fn moved(whole: Arc<Self>, by: Point<f32>, mask: Bounds<ScaledPixels>) -> Self {
+        let add = |p: Point<f32>| point(p.x + by.x, p.y + by.y);
+        let mut tiles = Vec::with_capacity(whole.tiles.len());
+        let mut curves = Vec::with_capacity(whole.curves.len());
+        for tile in &whole.tiles {
+            let moved = PathTile {
+                curve_start: curves.len() as u32,
+                top_left: add(tile.top_left),
+                bottom_right: add(tile.bottom_right),
+                reference: add(tile.reference),
+                curves_top_left: add(tile.curves_top_left),
+                curves_bottom_right: add(tile.curves_bottom_right),
+                ..*tile
+            };
+            if visible(&moved, mask) {
+                let start = tile.curve_start as usize;
+                let listed = &whole.curves[start..start + tile.curve_count as usize];
+                curves.extend(listed.iter().map(|curve| curve.moved(by)));
+                tiles.push(moved);
+            }
+        }
+        shrink_excess(&mut tiles);
+        shrink_excess(&mut curves);
+        Self {
+            bounds: whole.bounds + point(ScaledPixels(by.x), ScaledPixels(by.y)),
+            tiles,
+            curves,
+            geometry_key: OnceLock::new(),
+            _whole: Some(whole),
+        }
     }
 
     pub(super) fn all_visible(&self, mask: Bounds<ScaledPixels>) -> bool {
@@ -154,6 +193,8 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
     if curves.is_empty() {
         return PathTiles::default();
     }
+    #[cfg(test)]
+    BIN_COUNT.set(BIN_COUNT.get() + 1);
     BINNER.with_borrow_mut(|binner| {
         let (min, max, length) = binner.scale(curves, scale);
         let input_used = binner.input.len();
@@ -190,8 +231,19 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             tiles,
             curves,
             geometry_key: OnceLock::new(),
+            _whole: None,
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static BIN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn bin_count() -> usize {
+    BIN_COUNT.get()
 }
 
 // Even with u32::MAX curves, the area and listing cost fit comfortably
@@ -841,6 +893,15 @@ impl PathCurve {
             b: scale_point(self.b),
             sign: self.sign,
             pad: 0,
+        }
+    }
+
+    pub(super) fn moved(&self, by: Point<f32>) -> Self {
+        let add = |p: Point<f32>| point(p.x + by.x, p.y + by.y);
+        Self {
+            p0: add(self.p0),
+            p1: add(self.p1),
+            ..*self
         }
     }
 
