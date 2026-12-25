@@ -17,7 +17,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Parts of a word of at least this many bytes get their fallback font before they are shaped.
 /// Shorter ones gain nothing from it.
-const LONG_PART: usize = 64;
+pub(super) const LONG_PART: usize = 64;
 
 impl CosmicTextSystemState {
     /// Gives the letters of long words that the font of the text lacks the font that cosmic-text

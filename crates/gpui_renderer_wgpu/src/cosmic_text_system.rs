@@ -2033,18 +2033,17 @@ impl CosmicTextSystemState {
         (max_ascent, max_descent)
     }
 
-    fn layout_line_no_separators(
+    /// Shapes text that is not empty, in fallback fonts where its own fonts lack characters.
+    fn shape_line_no_separators(
         &mut self,
         text: &str,
-        font_size: Pixels,
         font_runs: &[FontRun],
         first_segment: bool,
-    ) -> LineLayout {
+    ) -> ShapeLine {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
-        let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
         for run in font_runs {
-            if run.len == 0 && !text.is_empty() {
+            if run.len == 0 {
                 continue;
             }
             let run_end = offs + run.len;
@@ -2100,16 +2099,6 @@ impl CosmicTextSystemState {
             self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
-        // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
-        // loaded yet.
-        if text.is_empty() {
-            return LineLayout {
-                font_size,
-                ascent: max_ascent.into(),
-                descent: max_descent.into(),
-                ..Default::default()
-            };
-        }
         self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
 
         // Even a single partial span can split a word from the default attributes.
@@ -2141,7 +2130,6 @@ impl CosmicTextSystemState {
             has_partial_span = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
-        let line_is_rtl = line.rtl;
         let has_split_word = has_several_scripts(text)
             && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
         if let Some(shared_words) = shared_words {
@@ -2156,6 +2144,29 @@ impl CosmicTextSystemState {
         if has_partial_span || has_split_word {
             order_runs_in_rtl_words(&mut line);
         }
+        line
+    }
+
+    fn layout_line_no_separators(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        first_segment: bool,
+    ) -> LineLayout {
+        let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
+        // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
+        // loaded yet.
+        if text.is_empty() {
+            return LineLayout {
+                font_size,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
+                ..Default::default()
+            };
+        }
+        let line = self.shape_line_no_separators(text, font_runs, first_segment);
+        let line_is_rtl = line.rtl;
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -2212,25 +2223,11 @@ impl CosmicTextSystemState {
                 && a.font_weight == b.font_weight
         }) {
             let glyph = &group[0];
-            let mut font_id = span_font_id(glyph.metadata);
-            if self.loaded_fonts.get(font_id.0).is_none_or(|loaded_font| {
-                loaded_font.font.id() != glyph.font_id
-                    || (loaded_font.weight_axis.is_some()
-                        && loaded_font.weight != glyph.font_weight)
-            }) {
-                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
-                    std::result::Result::Ok(resolved_id) => {
-                        font_id = resolved_id;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "failed to resolve cosmic font id {:?}: {error:#}",
-                            glyph.font_id
-                        );
-                        continue;
-                    }
-                }
-            }
+            let Some(font_id) =
+                self.font_id_of_glyph(glyph.metadata, glyph.font_id, glyph.font_weight)
+            else {
+                continue;
+            };
             let loaded_font = self.loaded_font(font_id);
             // Neighboring spans can fall back to the same face.
             let run = if let Some(last_run) = runs
@@ -2391,6 +2388,25 @@ impl CosmicTextSystemState {
             }
         }
         self.find_color_emoji_font(character)
+    }
+
+    /// The font that a glyph of a span with `metadata` was shaped in.
+    fn font_id_of_glyph(
+        &mut self,
+        metadata: usize,
+        id: cosmic_text::fontdb::ID,
+        weight: Weight,
+    ) -> Option<FontId> {
+        let font_id = span_font_id(metadata);
+        if self.loaded_fonts.get(font_id.0).is_some_and(|loaded_font| {
+            loaded_font.font.id() == id
+                && (loaded_font.weight_axis.is_none() || loaded_font.weight == weight)
+        }) {
+            return Some(font_id);
+        }
+        self.font_id_for_cosmic_id(id, weight)
+            .inspect_err(|error| log::warn!("failed to resolve cosmic font id {id:?}: {error:#}"))
+            .ok()
     }
 
     /// Gives the emoji of a run a font that draws them in color, if there is one. The first font
