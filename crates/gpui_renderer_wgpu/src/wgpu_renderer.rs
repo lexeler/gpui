@@ -2358,7 +2358,7 @@ impl WgpuRendererCore {
             effects_on,
             needs_snapshot.then_some((frame_texture, size)),
         );
-        for scissor in scissors {
+        if !scissors.is_empty() {
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -2370,7 +2370,7 @@ impl WgpuRendererCore {
                 depth_scale,
                 clear_color,
                 effects_on,
-                scissor,
+                &scissors,
                 &mut queries,
             )?;
         }
@@ -2392,7 +2392,8 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish())))
     }
 
-    /// Draws the part of `scene` in `scissor`, or all of it.
+    /// Draws `parts` of `scene`, which don't overlap, or all of it if that is `[None]`. Each batch is drawn in every
+    /// part before the next one, so that an effect finds what is below it, even across parts.
     fn encode_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2405,7 +2406,7 @@ impl WgpuRendererCore {
         depth_scale: f32,
         clear_color: wgpu::Color,
         effects_on: bool,
-        scissor: Option<Scissor>,
+        parts: &[Option<Scissor>],
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
@@ -2413,7 +2414,9 @@ impl WgpuRendererCore {
         let runs_effect = |custom: &gpui::PaintCustom| {
             effects_on
                 && custom.effect().is_some_and(|placed| {
-                    effect::effect_scissor_in(placed, size, scissor).is_some()
+                    parts
+                        .iter()
+                        .any(|&part| effect::effect_scissor_in(placed, size, part).is_some())
                 })
         };
         let mut effect_quads = scene
@@ -2427,18 +2430,12 @@ impl WgpuRendererCore {
             });
         let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
 
-        let damage_rect = scissor.map(DamageRect::from_scissor);
         let compacted = self.instance_scratch.active;
-        let instance_damage = if instance_bindings.single_scissor {
-            None
-        } else {
-            damage_rect
-        };
-
+        let is_partial = parts.iter().all(Option::is_some);
         let needed_pipelines = self.resources.pipelines.needed_for_frame(
             scene,
             instance_bindings.path_tiles.tiles.bind_group.is_some(),
-            scissor.is_some(),
+            is_partial,
             clear_color,
         );
         let compiled_pipelines = self.resources.pipelines.ensure(
@@ -2456,25 +2453,28 @@ impl WgpuRendererCore {
         let _ = compiled_pipelines;
 
         {
-            let color_load = if scissor.is_some() {
+            let color_load = if is_partial {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
             let mut pass =
                 begin_scene_pass(encoder, frame_view, depth_view, size, color_load, queries);
-            if let Some((x, y, w, h)) = scissor {
-                pass.set_scissor_rect(x, y, w, h);
-            }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-            self.draw_opaque_quads(
-                &scene.quads,
-                0..painted,
-                damage_rect,
-                instance_bindings,
-                &mut pass,
-            );
-            if let Some((x, y, w, h)) = scissor {
+            for &part in parts {
+                if let Some((x, y, w, h)) = part {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+                self.draw_opaque_quads(
+                    &scene.quads,
+                    0..painted,
+                    part.map(DamageRect::from_scissor),
+                    instance_bindings,
+                    &mut pass,
+                );
+                let Some((x, y, w, h)) = part else {
+                    continue;
+                };
                 // The quads above an effect aren't drawn yet, and it would read what they will hide.
                 for (x, y, w, h) in uncovered(&scene.quads[..painted], (x, y, w, h)) {
                     let pipeline = if clear_color.a >= 1.0 {
@@ -2495,7 +2495,6 @@ impl WgpuRendererCore {
                     pass.set_scissor_rect(x, y, w, h);
                     pass.draw(0..4, 0..1);
                 }
-                pass.set_scissor_rect(x, y, w, h);
                 pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             }
 
@@ -2504,7 +2503,24 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             let mut last_depth: Option<(f32, f32)> = None;
-            for batch in scene.batches() {
+            // Every batch goes into each part before the next one does.
+            let batches = scene.batches().flat_map(|batch| {
+                parts
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, &part)| (batch.clone(), index, part))
+            });
+            for (batch, index, part) in batches {
+                let is_last_part = index + 1 == parts.len();
+                // Effects and custom passes go over the parts themselves.
+                if index > 0 && matches!(batch, PrimitiveBatch::Customs(_)) {
+                    continue;
+                }
+                if let Some((x, y, w, h)) = part {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+                let damage_rect = part.map(DamageRect::from_scissor);
+                let instance_damage = damage_rect.filter(|_| !instance_bindings.single_scissor);
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -2527,7 +2543,9 @@ impl WgpuRendererCore {
 
                 match batch {
                     PrimitiveBatch::Quads(range) => {
-                        quad_cursor += range.len() as u32;
+                        if is_last_part {
+                            quad_cursor += range.len() as u32;
+                        }
                         let range = instance_bindings.quad_instance_range(range);
                         Self::draw_instances_visible(
                             &mut self.resources,
@@ -2565,7 +2583,7 @@ impl WgpuRendererCore {
                             .as_ref()
                             .map(|paths| &paths[range.clone()]);
                         let mut bound = false;
-                        path_tile_cursor = for_each_visible_path_tile_run(
+                        let cursor = for_each_visible_path_tile_run(
                             &scene.paths[range],
                             path_tile_cursor,
                             damage_rect,
@@ -2595,6 +2613,9 @@ impl WgpuRendererCore {
                                 );
                             },
                         );
+                        if is_last_part {
+                            path_tile_cursor = cursor;
+                        }
                     }
                     PrimitiveBatch::Underlines(range) => {
                         let (items, range) = self.instance_scratch.underlines.slice_and_range(
@@ -2683,15 +2704,17 @@ impl WgpuRendererCore {
                             .chunk_by(|a, b| a.order == b.order && runs_effect(a) == runs_effect(b))
                         {
                             if !run.first().is_some_and(runs_effect) {
-                                custom::draw(
-                                    run,
-                                    &mut pass,
-                                    size,
-                                    self.target_format,
-                                    self.max_texture_size,
-                                    minimum_depth,
-                                    scissor,
-                                );
+                                for &part in parts {
+                                    custom::draw(
+                                        run,
+                                        &mut pass,
+                                        size,
+                                        self.target_format,
+                                        self.max_texture_size,
+                                        minimum_depth,
+                                        part,
+                                    );
+                                }
                                 continue;
                             }
                             end_scene_pass(pass, queries);
@@ -2706,7 +2729,7 @@ impl WgpuRendererCore {
                                 view: frame_view,
                                 view_format: self.target_format,
                                 size,
-                                scissor,
+                                parts,
                             };
                             for group in effect::groups(&effects) {
                                 self.effects.run(
@@ -2725,22 +2748,21 @@ impl WgpuRendererCore {
                                 wgpu::LoadOp::Load,
                                 queries,
                             );
-                            if let Some((x, y, w, h)) = scissor {
-                                pass.set_scissor_rect(x, y, w, h);
-                            }
                             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-                            self.draw_opaque_quads(
-                                &scene.quads,
-                                start..painted,
-                                damage_rect,
-                                instance_bindings,
-                                &mut pass,
-                            );
+                            for &part in parts {
+                                if let Some((x, y, w, h)) = part {
+                                    pass.set_scissor_rect(x, y, w, h);
+                                }
+                                self.draw_opaque_quads(
+                                    &scene.quads,
+                                    start..painted,
+                                    part.map(DamageRect::from_scissor),
+                                    instance_bindings,
+                                    &mut pass,
+                                );
+                            }
                         }
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-                        if let Some((x, y, w, h)) = scissor {
-                            pass.set_scissor_rect(x, y, w, h);
-                        }
                         last_depth = None;
                     }
                     // Surfaces are macOS-only for video playback and are not
